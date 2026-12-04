@@ -204,4 +204,33 @@ describe('CardKit 2.0 full card suite & transport manager', () => {
     expect(cbResp.card?.data?.schema).toBe('2.0');
     expect(cbResp.toast).toEqual({ type: 'info', content: 'ok' });
   });
+
+  test('CardKitManager serializes concurrent updateCard calls with strict monotonic sequence', async () => {
+    const observedSeqs: number[] = [];
+    const createMock = jest.fn().mockResolvedValue({ code: 0, data: { card_id: '73500099' } });
+    const updateMock = jest.fn().mockImplementation(async (req: any) => {
+      // Delay the first update longer than the second to prove strict serialization
+      const seq = req.data.sequence;
+      await new Promise((r) => setTimeout(r, seq === 2 ? 35 : 5));
+      observedSeqs.push(seq);
+      return { code: 0, data: {} };
+    });
+    const replyMock = jest.fn().mockResolvedValue({ code: 0, data: { message_id: 'om_seq_1' } });
+
+    const mockClient: any = {
+      cardkit: { v1: { card: { create: createMock, update: updateMock } } },
+      im: { message: { reply: replyMock, create: replyMock, patch: jest.fn() } },
+    };
+
+    const mgr = new CardKitManager(mockClient);
+    await mgr.replyCard('om_user_seq', buildWelcomeGuideCard(1));
+
+    await Promise.all([
+      mgr.updateCard('om_seq_1', buildConfigCard(1)),
+      mgr.updateCard('om_seq_1', buildSaveSuccessCard('夸克网盘')),
+      mgr.updateCard('om_seq_1', buildWelcomeGuideCard(2)),
+    ]);
+
+    expect(observedSeqs).toEqual([2, 3, 4]);
+  });
 });

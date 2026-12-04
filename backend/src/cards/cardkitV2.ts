@@ -329,6 +329,7 @@ const MAX_TRACKED_ENTITIES = 1000;
 export class CardKitManager {
   private readonly client: lark.Client;
   private readonly entities = new Map<string, TrackedCardEntity>();
+  private readonly updateQueues = new Map<string, Promise<boolean>>();
   private cardkitSupported: boolean | null = null;
 
   constructor(client: lark.Client) {
@@ -438,6 +439,20 @@ export class CardKitManager {
 
   public async updateCard(messageId: string, card: CardV2): Promise<boolean> {
     if (!messageId) return false;
+    const prev = this.updateQueues.get(messageId) || Promise.resolve(true);
+    const task = prev
+      .catch(() => false)
+      .then(() => this.doUpdateCard(messageId, card));
+    this.updateQueues.set(messageId, task);
+    task.finally(() => {
+      if (this.updateQueues.get(messageId) === task) {
+        this.updateQueues.delete(messageId);
+      }
+    });
+    return task;
+  }
+
+  private async doUpdateCard(messageId: string, card: CardV2): Promise<boolean> {
     const entity = this.entities.get(messageId);
     const cardApi = (this.client as any)?.cardkit?.v1?.card;
 

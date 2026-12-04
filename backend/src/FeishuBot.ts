@@ -34,7 +34,6 @@ import {
   buildDirCardV2,
   buildDoubanCardV2,
   buildDoubanDetailCardV2,
-  buildDoubanLoadingDetailCard,
   buildErrorCard,
   buildLoadingCard,
   buildResourceDetailCard,
@@ -64,6 +63,173 @@ const userStates = new Map<string, string>();
 const searchCache = new Map<string, any>();
 const cardStateCache = new Map<string, CardV2>();
 const doubanSnapshotCache = new Map<string, CardV2>();
+
+// Zero-flash pagination cache (5-min TTL) & per-message op sequence guard
+const DOUBAN_PAGE_TTL_MS = 5 * 60 * 1000;
+const DOUBAN_PAGE_CACHE_MAX = 100;
+const SYNC_ACTION_GRACE_MS = 1800;
+
+interface CachedDoubanPage {
+  card: CardV2;
+  movieCount: number;
+  cachedAt: number;
+}
+
+const doubanPageCache = new Map<string, CachedDoubanPage>();
+const doubanInflight = new Map<string, Promise<CachedDoubanPage>>();
+const cardOpSeq = new Map<string, number>();
+
+function nextCardOp(messageId: string): number {
+  const next = (cardOpSeq.get(messageId) || 0) + 1;
+  cardOpSeq.set(messageId, next);
+  return next;
+}
+
+function isLatestCardOp(messageId: string, opId: number): boolean {
+  return cardOpSeq.get(messageId) === opId;
+}
+
+function getDoubanCacheKey(type: string, tag: string, page: number): string {
+  return `${type}:${tag}:${page}`;
+}
+
+function getCachedDoubanPage(type: string, tag: string, page: number): CachedDoubanPage | null {
+  const key = getDoubanCacheKey(type, tag, page);
+  const hit = doubanPageCache.get(key);
+  if (!hit) return null;
+  if (Date.now() - hit.cachedAt > DOUBAN_PAGE_TTL_MS) {
+    doubanPageCache.delete(key);
+    return null;
+  }
+  return hit;
+}
+
+function setCachedDoubanPage(type: string, tag: string, page: number, entry: CachedDoubanPage): void {
+  const key = getDoubanCacheKey(type, tag, page);
+  if (doubanPageCache.size >= DOUBAN_PAGE_CACHE_MAX) {
+    const oldest = doubanPageCache.keys().next().value;
+    if (oldest) doubanPageCache.delete(oldest);
+  }
+  doubanPageCache.set(key, entry);
+}
+
+async function fetchDoubanPageCard(
+  type: string,
+  tag: string,
+  page: number,
+  client: lark.Client
+): Promise<CachedDoubanPage> {
+  const cached = getCachedDoubanPage(type, tag, page);
+  if (cached) return cached;
+
+  const key = getDoubanCacheKey(type, tag, page);
+  const existing = doubanInflight.get(key);
+  if (existing) return existing;
+
+  const promise = (async () => {
+    const ds = container.get<DoubanService>(TYPES.DoubanService);
+    const res = await ds.getHotList({
+      type,
+      tag,
+      page_limit: '10',
+      page_start: String(page * 10),
+    });
+    const movies = res.data || [];
+    const card = await buildDoubanCard(type, tag, movies, client, page);
+    const entry: CachedDoubanPage = {
+      card,
+      movieCount: movies.length,
+      cachedAt: Date.now(),
+    };
+    setCachedDoubanPage(type, tag, page, entry);
+    return entry;
+  })();
+
+  doubanInflight.set(key, promise);
+  promise.finally(() => {
+    if (doubanInflight.get(key) === promise) {
+      doubanInflight.delete(key);
+    }
+  });
+  return promise;
+}
+
+function prefetchNextDoubanPage(type: string, tag: string, nextPage: number, client: lark.Client): void {
+  if (getCachedDoubanPage(type, tag, nextPage)) return;
+  fetchDoubanPageCard(type, tag, nextPage, client).catch(() => {});
+}
+
+/**
+ * Perform an atomic, zero-flash card transition on a callback action:
+ * - Never wipes the existing list to an empty loading placeholder.
+ * - If `work()` completes within `SYNC_ACTION_GRACE_MS`, applies the final card directly in one atomic update.
+ * - If `work()` takes longer, returns a lightweight toast while keeping the current list stable, then
+ *   applies ONE atomic `cardKit.updateCard` once ready (guarded by per-message `opSeq` against stale overwrites).
+ */
+async function raceAtomicCardAction(
+  cardKit: CardKitManager,
+  openMessageId: string,
+  work: () => Promise<CardV2 | null>,
+  options: {
+    pendingToast: string;
+    doneToast?: string;
+    onResolved?: (card: CardV2) => void;
+    errorToast?: string;
+  }
+): Promise<Record<string, any>> {
+  const opId = nextCardOp(openMessageId);
+  const TIMEOUT_SENTINEL = Symbol('timeout');
+
+  const workPromise = work()
+    .then((card) => ({ ok: true as const, card }))
+    .catch((err) => ({ ok: false as const, err }));
+
+  const raceRes = await Promise.race([
+    workPromise,
+    new Promise<typeof TIMEOUT_SENTINEL>((resolve) =>
+      setTimeout(() => resolve(TIMEOUT_SENTINEL), SYNC_ACTION_GRACE_MS)
+    ),
+  ]);
+
+  if (raceRes !== TIMEOUT_SENTINEL) {
+    if (!raceRes.ok) {
+      logger.error('Atomic card action error:', raceRes.err);
+      return {
+        toast: {
+          type: 'error',
+          content: options.errorToast || `操作失败: ${raceRes.err?.message || '未知错误'}`,
+        },
+      };
+    }
+    if (!raceRes.card || !isLatestCardOp(openMessageId, opId)) {
+      return {};
+    }
+    cardStateCache.set(openMessageId, raceRes.card);
+    options.onResolved?.(raceRes.card);
+    return cardKit.respondToAction(
+      openMessageId,
+      raceRes.card,
+      options.doneToast ? { type: 'info', content: options.doneToast } : undefined
+    );
+  }
+
+  // Slow path (>1.8s): keep current card intact (zero collapse/flash) and swap atomically when ready
+  workPromise.then(async (settled) => {
+    if (!isLatestCardOp(openMessageId, opId)) return;
+    if (!settled.ok) {
+      logger.error('Async atomic card action error:', settled.err);
+      return;
+    }
+    if (!settled.card) return;
+    cardStateCache.set(openMessageId, settled.card);
+    options.onResolved?.(settled.card);
+    await cardKit.updateCard(openMessageId, settled.card).catch((e) => {
+      logger.error('Async atomic card update failed:', e);
+    });
+  });
+
+  return { toast: { type: 'info', content: options.pendingToast } };
+}
 
 function getChannelsList(): ChannelItem[] {
   try {
@@ -670,19 +836,25 @@ export function startFeishuBot(): void {
         const type = 'movie';
         const tag = '热门';
         (async () => {
+          const cached = getCachedDoubanPage(type, tag, 0);
+          if (cached) {
+            const sentId = await cardKit.replyCard(messageId, cached.card);
+            if (sentId) cardStateCache.set(sentId, cached.card);
+            if (cached.movieCount === 10) prefetchNextDoubanPage(type, tag, 1, client);
+            return;
+          }
           const loadingCard = await buildDoubanCard(type, tag, [], client, 0);
           const sentId = await cardKit.replyCard(messageId, loadingCard);
           try {
-            const ds = container.get<DoubanService>(TYPES.DoubanService);
-            const res = await ds.getHotList({ type, tag, page_limit: '10', page_start: '0' });
-            const cardJson = await buildDoubanCard(type, tag, res.data || [], client, 0);
+            const entry = await fetchDoubanPageCard(type, tag, 0, client);
             if (sentId) {
-              cardStateCache.set(sentId, cardJson);
-              await cardKit.updateCard(sentId, cardJson);
+              cardStateCache.set(sentId, entry.card);
+              await cardKit.updateCard(sentId, entry.card);
             } else {
-              const fallbackId = await cardKit.replyCard(messageId, cardJson);
-              if (fallbackId) cardStateCache.set(fallbackId, cardJson);
+              const fallbackId = await cardKit.replyCard(messageId, entry.card);
+              if (fallbackId) cardStateCache.set(fallbackId, entry.card);
             }
+            if (entry.movieCount === 10) prefetchNextDoubanPage(type, tag, 1, client);
           } catch (e: any) {
             logger.error('Douban Hot Error:', e);
             if (sentId) {
@@ -997,16 +1169,22 @@ export function startFeishuBot(): void {
       if (action === 'view_hot_from_welcome') {
         (async () => {
           if (!openMessageId) return;
+          const cached = getCachedDoubanPage('movie', '热门', 0);
+          if (cached) {
+            const sentId = await cardKit.replyCard(openMessageId, cached.card);
+            if (sentId) cardStateCache.set(sentId, cached.card);
+            if (cached.movieCount === 10) prefetchNextDoubanPage('movie', '热门', 1, client);
+            return;
+          }
           const loadingCard = await buildDoubanCard('movie', '热门', [], client, 0);
           const sentId = await cardKit.replyCard(openMessageId, loadingCard);
           try {
-            const ds = container.get<DoubanService>(TYPES.DoubanService);
-            const res = await ds.getHotList({ type: 'movie', tag: '热门', page_limit: '10', page_start: '0' });
-            const cardJson = await buildDoubanCard('movie', '热门', res.data || [], client, 0);
+            const entry = await fetchDoubanPageCard('movie', '热门', 0, client);
             if (sentId) {
-              cardStateCache.set(sentId, cardJson);
-              await cardKit.updateCard(sentId, cardJson);
+              cardStateCache.set(sentId, entry.card);
+              await cardKit.updateCard(sentId, entry.card);
             }
+            if (entry.movieCount === 10) prefetchNextDoubanPage('movie', '热门', 1, client);
           } catch (e) {
             logger.error('Douban Hot Error:', e);
           }
@@ -1035,34 +1213,32 @@ export function startFeishuBot(): void {
         const type = actionValue.type;
         const tag = actionValue.tag;
         const page = Number(actionValue.page) || 0;
-        const pageStart = (page * 10).toString();
         if (!openMessageId) return {};
 
-        const loadingCard = await buildDoubanCard(type, tag, [], client, page);
-        const resp = await cardKit.respondToAction(openMessageId, loadingCard, {
-          type: 'info',
-          content: '🎬 正在拉取豆瓣榜单…',
-        });
-
-        (async () => {
-          try {
-            const ds = container.get<DoubanService>(TYPES.DoubanService);
-            const res = await ds.getHotList({ type, tag, page_limit: '10', page_start: pageStart });
-            const cardJson = await buildDoubanCard(type, tag, res.data || [], client, page);
-            cardStateCache.set(openMessageId, cardJson);
-            await cardKit.updateCard(openMessageId, cardJson);
-          } catch (e) {
-            logger.error('Douban Discover Update Error:', e);
+        let movieCount = 0;
+        return raceAtomicCardAction(
+          cardKit,
+          openMessageId,
+          async () => {
+            const entry = await fetchDoubanPageCard(type, tag, page, client);
+            movieCount = entry.movieCount;
+            return entry.card;
+          },
+          {
+            pendingToast: `🎬 正在加载第 ${page + 1} 页…`,
+            errorToast: '拉取豆瓣榜单失败，请重试',
+            onResolved: () => {
+              if (movieCount === 10) {
+                prefetchNextDoubanPage(type, tag, page + 1, client);
+              }
+            },
           }
-        })();
-
-        return resp;
+        );
       }
 
       if (action === 'douban_movie_detail') {
         const id = actionValue.id;
         const cover = actionValue.cover;
-        const title = actionValue.title;
         if (!openMessageId) return {};
 
         const currentCard = cardStateCache.get(openMessageId);
@@ -1071,28 +1247,19 @@ export function startFeishuBot(): void {
         }
         const doubanTabs = currentCard ? extractDoubanTabs(currentCard) : [];
 
-        const loadingDetailCard = buildDoubanLoadingDetailCard(title, doubanTabs);
-        const resp = await cardKit.respondToAction(openMessageId, loadingDetailCard, {
-          type: 'info',
-          content: '🎬 正在拉取资料…',
-        });
-
-        (async () => {
-          try {
+        return raceAtomicCardAction(
+          cardKit,
+          openMessageId,
+          async () => {
             const detail = await getDoubanFullDetail(id);
-            if (detail) {
-              const cardJson = await buildDoubanDetailCard(detail, client, doubanTabs, cover);
-              cardStateCache.set(openMessageId, cardJson);
-              await cardKit.updateCard(openMessageId, cardJson);
-            } else if (currentCard) {
-              await cardKit.updateCard(openMessageId, currentCard);
-            }
-          } catch (e) {
-            logger.error('Movie Detail Error:', e);
+            if (!detail) return currentCard || null;
+            return buildDoubanDetailCard(detail, client, doubanTabs, cover);
+          },
+          {
+            pendingToast: '🎬 正在拉取影片资料…',
+            errorToast: '拉取影片详情失败',
           }
-        })();
-
-        return resp;
+        );
       }
 
       if (action === 'search_douban') {
@@ -1105,30 +1272,25 @@ export function startFeishuBot(): void {
         }
         const doubanTabs = currentCard ? extractDoubanTabs(currentCard) : [];
 
-        const loadingSearchCard = buildSearchLoadingCard(keyword, doubanTabs);
-        const resp = await cardKit.respondToAction(openMessageId, loadingSearchCard, {
-          type: 'info',
-          content: '🔍 正在为您搜索: ' + keyword,
-        });
-
-        (async () => {
-          try {
+        return raceAtomicCardAction(
+          cardKit,
+          openMessageId,
+          async () => {
             const validItems = await searchAndValidateResources(keyword);
             const searchId = openMessageId + '_' + Date.now();
             searchCache.set(searchId, { keyword, items: validItems, backToDouban: true });
-            const cardJson = await buildSearchCard(searchId, 1, client, doubanTabs);
-            cardStateCache.set(openMessageId, cardJson);
-            await cardKit.updateCard(openMessageId, cardJson);
-          } catch (e) {
-            logger.error('Search Douban Error:', e);
+            return buildSearchCard(searchId, 1, client, doubanTabs);
+          },
+          {
+            pendingToast: '🔍 正在为您搜索: ' + keyword,
+            errorToast: '搜索资源失败，请重试',
           }
-        })();
-
-        return resp;
+        );
       }
 
       if (action === 'restore_douban_snapshot') {
         if (openMessageId && doubanSnapshotCache.has(openMessageId)) {
+          nextCardOp(openMessageId);
           const snapshot = doubanSnapshotCache.get(openMessageId)!;
           cardStateCache.set(openMessageId, snapshot);
           return cardKit.respondToAction(openMessageId, snapshot);
@@ -1142,55 +1304,64 @@ export function startFeishuBot(): void {
         if (!searchCache.has(searchId)) {
           return { toast: { type: 'error', content: '搜索结果已过期，请重新搜索' } };
         }
+        if (!openMessageId) return {};
 
         let doubanTabs: Record<string, any>[] = [];
-        if (openMessageId && doubanSnapshotCache.has(openMessageId)) {
+        if (doubanSnapshotCache.has(openMessageId)) {
           const cacheVal = searchCache.get(searchId);
           if (cacheVal && cacheVal.backToDouban) {
             doubanTabs = extractDoubanTabs(doubanSnapshotCache.get(openMessageId));
           }
         }
 
-        const cardJson = await buildSearchCard(searchId, page, client, doubanTabs);
-        if (openMessageId) {
-          cardStateCache.set(openMessageId, cardJson);
-        }
-        return cardKit.respondToAction(openMessageId, cardJson, {
-          type: 'info',
-          content: `已切换至第 ${page} 页`,
-        });
+        return raceAtomicCardAction(
+          cardKit,
+          openMessageId,
+          () => buildSearchCard(searchId, page, client, doubanTabs),
+          {
+            pendingToast: `正在切换至第 ${page} 页…`,
+            doneToast: `已切换至第 ${page} 页`,
+            errorToast: '翻页失败，请重试',
+          }
+        );
       }
 
       if (action === 'view_details' || action === 'view_details_page') {
         if (!openMessageId) return { toast: { type: 'error', content: '无法获取原消息上下文' } };
         const page = Number(actionValue.page) || 1;
 
+        const fetchDetailCard = async (): Promise<CardV2> => {
+          const service = new QuarkService();
+          service.setCookieString(process.env.QUARK_COOKIE || '');
+          const shareInfo = await service.getShareInfoDeep(pwdId, '', page);
+          if (!shareInfo || !shareInfo.data || !shareInfo.data.list) {
+            throw new Error('分享链接已失效或需要提取码');
+          }
+
+          const fileList = shareInfo.data.list
+            .map((f: any) => {
+              const sizeStr = f.size ? ` (${formatBytes(f.size)})` : '';
+              return `📄 ${f.file_name || f.fileName || '未知文件'}${sizeStr}`;
+            })
+            .join('\n');
+          let fileStr = fileList || '目录为空';
+          if (fileStr.length > 2000) {
+            fileStr = fileStr.substring(0, 2000) + '\n… (更多文件已省略)';
+          }
+          return buildResourceDetailCard(pwdId, fileStr, page, Boolean(shareInfo.data.hasMore));
+        };
+
+        if (action === 'view_details_page') {
+          return raceAtomicCardAction(cardKit, openMessageId, fetchDetailCard, {
+            pendingToast: `⏳ 正在加载第 ${page} 页…`,
+            errorToast: '加载文件列表失败',
+          });
+        }
+
         (async () => {
           try {
-            const service = new QuarkService();
-            service.setCookieString(process.env.QUARK_COOKIE || '');
-            const shareInfo = await service.getShareInfoDeep(pwdId, '', page);
-            if (!shareInfo || !shareInfo.data || !shareInfo.data.list) {
-              throw new Error('分享链接已失效或需要提取码');
-            }
-
-            const fileList = shareInfo.data.list
-              .map((f: any) => {
-                const sizeStr = f.size ? ` (${formatBytes(f.size)})` : '';
-                return `📄 ${f.file_name || f.fileName || '未知文件'}${sizeStr}`;
-              })
-              .join('\n');
-            let fileStr = fileList || '目录为空';
-            if (fileStr.length > 2000) {
-              fileStr = fileStr.substring(0, 2000) + '\n… (更多文件已省略)';
-            }
-
-            const detailCard = buildResourceDetailCard(pwdId, fileStr, page, Boolean(shareInfo.data.hasMore));
-            if (action === 'view_details') {
-              await cardKit.replyCard(openMessageId, detailCard);
-            } else {
-              await cardKit.updateCard(openMessageId, detailCard);
-            }
+            const detailCard = await fetchDetailCard();
+            await cardKit.replyCard(openMessageId, detailCard);
           } catch (error: any) {
             const errMsg = error.response?.data?.message || error.message || '未知错误';
             await cardKit.replyCard(openMessageId, buildErrorCard('📑 无法获取详情', errMsg)).catch(() => {});
@@ -1242,28 +1413,19 @@ export function startFeishuBot(): void {
         if (!isUpdateAdmin(openId)) {
           return { toast: { type: 'error', content: '🔒 仅管理员可检查与执行更新' } };
         }
-        const loadingCard = buildLoadingCard('🔄 检查 GitHub 更新', '正在获取远端最新版本与变更记录…');
-        const resp = await cardKit.respondToAction(openMessageId, loadingCard, {
-          type: 'info',
-          content: '🔄 正在检查 GitHub 更新…',
-        });
-        (async () => {
-          try {
+        if (!openMessageId) return {};
+        return raceAtomicCardAction(
+          cardKit,
+          openMessageId,
+          async () => {
             const checkRes = await checkForUpdate();
-            const checkCard = buildUpdateCheckCard(checkRes);
-            if (openMessageId) {
-              await cardKit.updateCard(openMessageId, checkCard);
-            }
-          } catch (e: any) {
-            logger.error('Update check error:', e);
-            if (openMessageId) {
-              await cardKit
-                .updateCard(openMessageId, buildErrorCard('⚠️ 检查更新失败', e?.message || String(e)))
-                .catch(() => {});
-            }
+            return buildUpdateCheckCard(checkRes);
+          },
+          {
+            pendingToast: '🔄 正在检查 GitHub 更新…',
+            errorToast: '检查更新失败，请重试',
           }
-        })();
-        return resp;
+        );
       }
 
       if (action === 'update_confirm') {
