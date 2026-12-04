@@ -24,8 +24,9 @@ if [ "$1" == "--help" ] || [ "$1" == "-h" ]; then
     exit 0
 fi
 
+APP_VERSION=$(node -p "require('./package.json').version" 2>/dev/null || echo "1.0.0")
 echo -e "${GREEN}==========================================="
-echo -e "      FeishuSaver 部署安装向导 (v0.2.6)"
+echo -e "      FeishuSaver 部署安装向导 (v${APP_VERSION})"
 echo -e "===========================================${NC}"
 
 # 检查并自适应 Node.js 与 npm 环境

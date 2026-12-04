@@ -24,3 +24,5 @@ config.private.ts
 .DS_Store
 *.log
 .feishu_chat_id
+.update_notify.json
+.agents/
