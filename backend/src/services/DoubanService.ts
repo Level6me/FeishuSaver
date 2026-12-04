@@ -20,18 +20,15 @@ export class DoubanService {
       this.baseUrl,
       AxiosHeaders.from({
         accept: "*/*",
-        "accept-language": "zh-CN,zh;q=0.9,en;q=0.8,en-GB;q=0.7,en-US;q=0.6",
-        priority: "u=1, i",
-        "sec-ch-ua": '"Not A(Brand";v="8", "Chromium";v="132", "Microsoft Edge";v="132"',
-        "sec-ch-ua-mobile": "?0",
-        "sec-ch-ua-platform": '"Windows"',
-        "sec-fetch-dest": "empty",
-        "sec-fetch-mode": "cors",
-        "sec-fetch-site": "same-origin",
+        "accept-language": "zh-CN,zh;q=0.9,en;q=0.8",
+        "User-Agent":
+          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36",
         "x-requested-with": "XMLHttpRequest",
         Referer: "https://movie.douban.com/",
-        "Referrer-Policy": "unsafe-url",
-      })
+      }),
+      false,
+      undefined,
+      7000
     );
   }
 
@@ -41,22 +38,31 @@ export class DoubanService {
     page_limit: string;
     page_start: string;
   }): Promise<{ data: DoubanSubject[] }> {
-    try {
-      const response = await this.api.get("/search_subjects", {
-        params: params,
-      });
-      if (response.data && response.data.subjects) {
-        return {
-          data: response.data.subjects,
-        };
-      } else {
-        return {
-          data: [],
-        };
+    const cookie = (process.env.DOUBAN_COOKIE || "").trim();
+    const headers = cookie ? { Cookie: cookie } : undefined;
+    let lastError: any;
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const response = await this.api.get("/search_subjects", {
+          params,
+          headers,
+        });
+        if (response.data && Array.isArray(response.data.subjects)) {
+          return {
+            data: response.data.subjects,
+          };
+        }
+        return { data: [] };
+      } catch (error: any) {
+        lastError = error;
+        if (attempt === 0) {
+          await new Promise((r) => setTimeout(r, 400));
+        }
       }
-    } catch (error) {
-      console.error("Error fetching hot list:", error);
-      throw error;
     }
+
+    console.error("Error fetching hot list:", lastError);
+    throw lastError;
   }
 }

@@ -64,10 +64,19 @@ const searchCache = new Map<string, any>();
 const cardStateCache = new Map<string, CardV2>();
 const doubanSnapshotCache = new Map<string, CardV2>();
 
-// Zero-flash pagination cache (5-min TTL) & per-message op sequence guard
+// Zero-flash batch pagination cache & per-message op sequence guard
+const DOUBAN_PAGE_SIZE = 10;
+const DOUBAN_BATCH_SIZE = 50; // 1 Douban HTTP call serves 5 pages (50 movies)
+const DOUBAN_BATCH_TTL_MS = 10 * 60 * 1000;
 const DOUBAN_PAGE_TTL_MS = 5 * 60 * 1000;
 const DOUBAN_PAGE_CACHE_MAX = 100;
-const SYNC_ACTION_GRACE_MS = 1800;
+const DOUBAN_ABSTRACT_TTL_MS = 30 * 60 * 1000;
+const SYNC_ACTION_GRACE_MS = 2000;
+
+interface CachedDoubanBatch {
+  movies: any[];
+  cachedAt: number;
+}
 
 interface CachedDoubanPage {
   card: CardV2;
@@ -75,9 +84,13 @@ interface CachedDoubanPage {
   cachedAt: number;
 }
 
+const doubanBatchCache = new Map<string, CachedDoubanBatch>();
+const doubanBatchInflight = new Map<string, Promise<any[]>>();
 const doubanPageCache = new Map<string, CachedDoubanPage>();
 const doubanInflight = new Map<string, Promise<CachedDoubanPage>>();
+const abstractCache = new Map<string, { text: string; cachedAt: number }>();
 const cardOpSeq = new Map<string, number>();
+const cardActiveTarget = new Map<string, string>();
 
 function nextCardOp(messageId: string): number {
   const next = (cardOpSeq.get(messageId) || 0) + 1;
@@ -91,6 +104,57 @@ function isLatestCardOp(messageId: string, opId: number): boolean {
 
 function getDoubanCacheKey(type: string, tag: string, page: number): string {
   return `${type}:${tag}:${page}`;
+}
+
+function getDoubanBatchKey(type: string, tag: string, batchIdx: number): string {
+  return `${type}:${tag}:b${batchIdx}`;
+}
+
+function getCachedDoubanBatch(type: string, tag: string, batchIdx: number): any[] | null {
+  const key = getDoubanBatchKey(type, tag, batchIdx);
+  const hit = doubanBatchCache.get(key);
+  if (!hit) return null;
+  if (Date.now() - hit.cachedAt > DOUBAN_BATCH_TTL_MS) {
+    doubanBatchCache.delete(key);
+    return null;
+  }
+  return hit.movies;
+}
+
+async function fetchDoubanBatch(type: string, tag: string, batchIdx: number): Promise<any[]> {
+  const cached = getCachedDoubanBatch(type, tag, batchIdx);
+  if (cached) return cached;
+
+  const key = getDoubanBatchKey(type, tag, batchIdx);
+  const inflight = doubanBatchInflight.get(key);
+  if (inflight) return inflight;
+
+  const promise = (async () => {
+    const ds = container.get<DoubanService>(TYPES.DoubanService);
+    const res = await ds.getHotList({
+      type,
+      tag,
+      page_limit: String(DOUBAN_BATCH_SIZE),
+      page_start: String(batchIdx * DOUBAN_BATCH_SIZE),
+    });
+    const movies = res.data || [];
+    if (movies.length > 0) {
+      if (doubanBatchCache.size >= 60) {
+        const oldest = doubanBatchCache.keys().next().value;
+        if (oldest) doubanBatchCache.delete(oldest);
+      }
+      doubanBatchCache.set(key, { movies, cachedAt: Date.now() });
+    }
+    return movies;
+  })();
+
+  doubanBatchInflight.set(key, promise);
+  promise.finally(() => {
+    if (doubanBatchInflight.get(key) === promise) {
+      doubanBatchInflight.delete(key);
+    }
+  });
+  return promise;
 }
 
 function getCachedDoubanPage(type: string, tag: string, page: number): CachedDoubanPage | null {
@@ -117,7 +181,8 @@ async function fetchDoubanPageCard(
   type: string,
   tag: string,
   page: number,
-  client: lark.Client
+  client: lark.Client,
+  skipAbstractNetwork = false
 ): Promise<CachedDoubanPage> {
   const cached = getCachedDoubanPage(type, tag, page);
   if (cached) return cached;
@@ -127,21 +192,20 @@ async function fetchDoubanPageCard(
   if (existing) return existing;
 
   const promise = (async () => {
-    const ds = container.get<DoubanService>(TYPES.DoubanService);
-    const res = await ds.getHotList({
-      type,
-      tag,
-      page_limit: '10',
-      page_start: String(page * 10),
-    });
-    const movies = res.data || [];
-    const card = await buildDoubanCard(type, tag, movies, client, page);
+    const startOffset = page * DOUBAN_PAGE_SIZE;
+    const batchIdx = Math.floor(startOffset / DOUBAN_BATCH_SIZE);
+    const localOffset = startOffset % DOUBAN_BATCH_SIZE;
+    const batchMovies = await fetchDoubanBatch(type, tag, batchIdx);
+    const movies = batchMovies.slice(localOffset, localOffset + DOUBAN_PAGE_SIZE);
+    const card = await buildDoubanCard(type, tag, movies, client, page, skipAbstractNetwork);
     const entry: CachedDoubanPage = {
       card,
       movieCount: movies.length,
       cachedAt: Date.now(),
     };
-    setCachedDoubanPage(type, tag, page, entry);
+    if (movies.length > 0) {
+      setCachedDoubanPage(type, tag, page, entry);
+    }
     return entry;
   })();
 
@@ -156,12 +220,16 @@ async function fetchDoubanPageCard(
 
 function prefetchNextDoubanPage(type: string, tag: string, nextPage: number, client: lark.Client): void {
   if (getCachedDoubanPage(type, tag, nextPage)) return;
-  fetchDoubanPageCard(type, tag, nextPage, client).catch(() => {});
+  const nextBatchIdx = Math.floor((nextPage * DOUBAN_PAGE_SIZE) / DOUBAN_BATCH_SIZE);
+  // Only warm cover images when the next page's movie list is already in batch memory (zero extra Douban list traffic)
+  if (!getCachedDoubanBatch(type, tag, nextBatchIdx)) return;
+  fetchDoubanPageCard(type, tag, nextPage, client, true).catch(() => {});
 }
 
 /**
  * Perform an atomic, zero-flash card transition on a callback action:
  * - Never wipes the existing list to an empty loading placeholder.
+ * - Deduplicates repeated clicks on the exact same target so double-clicks never cancel an in-flight load.
  * - If `work()` completes within `SYNC_ACTION_GRACE_MS`, applies the final card directly in one atomic update.
  * - If `work()` takes longer, returns a lightweight toast while keeping the current list stable, then
  *   applies ONE atomic `cardKit.updateCard` once ready (guarded by per-message `opSeq` against stale overwrites).
@@ -171,13 +239,27 @@ async function raceAtomicCardAction(
   openMessageId: string,
   work: () => Promise<CardV2 | null>,
   options: {
+    targetKey?: string;
     pendingToast: string;
     doneToast?: string;
     onResolved?: (card: CardV2) => void;
     errorToast?: string;
   }
 ): Promise<Record<string, any>> {
+  if (options.targetKey && cardActiveTarget.get(openMessageId) === options.targetKey) {
+    return { toast: { type: 'info', content: options.pendingToast } };
+  }
+
   const opId = nextCardOp(openMessageId);
+  if (options.targetKey) {
+    cardActiveTarget.set(openMessageId, options.targetKey);
+  }
+  const clearActiveTarget = () => {
+    if (options.targetKey && isLatestCardOp(openMessageId, opId)) {
+      cardActiveTarget.delete(openMessageId);
+    }
+  };
+
   const TIMEOUT_SENTINEL = Symbol('timeout');
 
   const workPromise = work()
@@ -192,6 +274,7 @@ async function raceAtomicCardAction(
   ]);
 
   if (raceRes !== TIMEOUT_SENTINEL) {
+    clearActiveTarget();
     if (!raceRes.ok) {
       logger.error('Atomic card action error:', raceRes.err);
       return {
@@ -213,8 +296,9 @@ async function raceAtomicCardAction(
     );
   }
 
-  // Slow path (>1.8s): keep current card intact (zero collapse/flash) and swap atomically when ready
+  // Slow path (>2.0s): keep current card intact (zero collapse/flash) and swap atomically when ready
   workPromise.then(async (settled) => {
+    clearActiveTarget();
     if (!isLatestCardOp(openMessageId, opId)) return;
     if (!settled.ok) {
       logger.error('Async atomic card action error:', settled.err);
@@ -346,10 +430,23 @@ function parseChannelBatchInput(text: string): ChannelItem[] {
 }
 
 async function getDoubanAbstract(subjectId: string): Promise<string> {
+  if (!subjectId) return '';
+  const hit = abstractCache.get(subjectId);
+  if (hit && Date.now() - hit.cachedAt < DOUBAN_ABSTRACT_TTL_MS) {
+    return hit.text;
+  }
   try {
+    const headers: Record<string, string> = {
+      Referer: 'https://movie.douban.com/',
+      'User-Agent':
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36',
+    };
+    if (process.env.DOUBAN_COOKIE) {
+      headers.Cookie = process.env.DOUBAN_COOKIE;
+    }
     const res = await axios.get('https://movie.douban.com/j/subject_abstract?subject_id=' + subjectId, {
-      headers: { Referer: 'https://movie.douban.com/' },
-      timeout: 3000,
+      headers,
+      timeout: 1400,
     });
     if (res.data && res.data.subject) {
       const s = res.data.subject;
@@ -360,10 +457,46 @@ async function getDoubanAbstract(subjectId: string): Promise<string> {
       if (s.duration) arr.push(s.duration);
       if (s.directors && s.directors.length > 0) arr.push(s.directors.join('/'));
       if (s.actors && s.actors.length > 0) arr.push(s.actors.slice(0, 3).join('/'));
-      return arr.join(' / ');
+      const text = arr.join(' / ');
+      if (abstractCache.size >= 500) {
+        const oldest = abstractCache.keys().next().value;
+        if (oldest) abstractCache.delete(oldest);
+      }
+      abstractCache.set(subjectId, { text, cachedAt: Date.now() });
+      return text;
     }
   } catch (_) {}
   return '';
+}
+
+async function fetchAbstractsBounded(movies: any[], skipNetwork = false): Promise<string[]> {
+  const results = movies.map((m) => {
+    const hit = abstractCache.get(m.id);
+    return hit && Date.now() - hit.cachedAt < DOUBAN_ABSTRACT_TTL_MS ? hit.text : '';
+  });
+  if (skipNetwork || movies.length === 0) return results;
+
+  // Throttle to max 2 concurrent requests & cap total page wait at 1500ms so Douban never stalls pagination
+  let cursor = 0;
+  let stopped = false;
+  const worker = async () => {
+    while (!stopped && cursor < movies.length) {
+      const idx = cursor++;
+      if (results[idx]) continue;
+      results[idx] = await getDoubanAbstract(movies[idx].id);
+    }
+  };
+
+  await Promise.race([
+    Promise.all([worker(), worker()]),
+    new Promise<void>((resolve) =>
+      setTimeout(() => {
+        stopped = true;
+        resolve();
+      }, 1500)
+    ),
+  ]);
+  return results;
 }
 
 async function getDoubanFullDetail(subjectId: string): Promise<any> {
@@ -408,14 +541,17 @@ async function getFeishuImageKey(coverUrl: string | undefined, client: lark.Clie
     const res = await axios.get(coverUrl, {
       responseType: 'arraybuffer',
       headers: { Referer: 'https://movie.douban.com/' },
-      timeout: 5000,
+      timeout: 4500,
     });
-    const uploadRes = await client.im.image.create({
-      data: {
-        image_type: 'message',
-        image: res.data,
-      },
-    });
+    const uploadRes = await Promise.race([
+      client.im.image.create({
+        data: {
+          image_type: 'message',
+          image: res.data,
+        },
+      }),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 5000)),
+    ]);
     if (uploadRes?.image_key) {
       imageKeyCache.set(coverUrl, uploadRes.image_key);
       return uploadRes.image_key;
@@ -431,11 +567,12 @@ async function buildDoubanCard(
   tag: string,
   movies: any[],
   client: lark.Client,
-  page = 0
+  page = 0,
+  skipAbstractNetwork = false
 ): Promise<CardV2> {
   const [imgKeys, abstracts] = await Promise.all([
     Promise.all(movies.map((m) => getFeishuImageKey(m.cover, client))),
-    Promise.all(movies.map((m) => getDoubanAbstract(m.id))),
+    fetchAbstractsBounded(movies, skipAbstractNetwork),
   ]);
   return buildDoubanCardV2(type, tag, movies, imgKeys, abstracts, page);
 }
@@ -1225,6 +1362,7 @@ export function startFeishuBot(): void {
             return entry.card;
           },
           {
+            targetKey: `douban_discover:${type}:${tag}:${page}`,
             pendingToast: `🎬 正在加载第 ${page + 1} 页…`,
             errorToast: '拉取豆瓣榜单失败，请重试',
             onResolved: () => {
@@ -1256,6 +1394,7 @@ export function startFeishuBot(): void {
             return buildDoubanDetailCard(detail, client, doubanTabs, cover);
           },
           {
+            targetKey: `douban_detail:${id}`,
             pendingToast: '🎬 正在拉取影片资料…',
             errorToast: '拉取影片详情失败',
           }
@@ -1319,6 +1458,7 @@ export function startFeishuBot(): void {
           openMessageId,
           () => buildSearchCard(searchId, page, client, doubanTabs),
           {
+            targetKey: `change_page:${searchId}:${page}`,
             pendingToast: `正在切换至第 ${page} 页…`,
             doneToast: `已切换至第 ${page} 页`,
             errorToast: '翻页失败，请重试',
@@ -1353,6 +1493,7 @@ export function startFeishuBot(): void {
 
         if (action === 'view_details_page') {
           return raceAtomicCardAction(cardKit, openMessageId, fetchDetailCard, {
+            targetKey: `view_details_page:${pwdId}:${page}`,
             pendingToast: `⏳ 正在加载第 ${page} 页…`,
             errorToast: '加载文件列表失败',
           });
