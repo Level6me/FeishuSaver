@@ -320,12 +320,19 @@ interface TrackedCardEntity {
 const MAX_TRACKED_ENTITIES = 1000;
 
 /**
- * Unified CardKit 2.0 transport manager.
- * - Uses native `cardkit.v1.card.create` + `{ type: "card", data: { card_id } }` + `cardkit.v1.card.update`
- *   whenever the Feishu app has `cardkit:card:write` enabled.
- * - Gracefully degrades to direct Card JSON 2.0 (`schema: "2.0"`) over `im.message.{reply,create,patch}`
- *   if CardKit entity permission is unavailable, without losing Card 2.0 UI or interactivity.
+ * Unified Card 2.0 transport manager.
+ * - Defaults to direct Card JSON 2.0 (`schema: "2.0"`, `config.update_multi: true`) over
+ *   `im.message.{reply,create,patch}` + synchronous `{ card: { type: "raw", data } }` in `card.action.trigger`.
+ *   This guarantees instant atomic callback updates, zero callback/entity race conditions, and full
+ *   compatibility across bot restarts (no in-memory `card_id`/`sequence` loss).
+ * - Optionally supports native CardKit Entity mode (`{ useEntity: true }`) via `cardkit.v1.card.{create,update}`
+ *   with serialized monotonic `sequence` numbers for streaming cards.
  */
+export interface SendCardOptions {
+  /** Opt in to CardKit Entity (`card_id`) transport; defaults to false (direct Card JSON 2.0). */
+  useEntity?: boolean;
+}
+
 export class CardKitManager {
   private readonly client: lark.Client;
   private readonly entities = new Map<string, TrackedCardEntity>();
@@ -399,8 +406,12 @@ export class CardKitManager {
     return null;
   }
 
-  public async replyCard(parentMessageId: string, card: CardV2): Promise<string | undefined> {
-    const cardId = await this.tryCreateCardEntity(card);
+  public async replyCard(
+    parentMessageId: string,
+    card: CardV2,
+    options?: SendCardOptions
+  ): Promise<string | undefined> {
+    const cardId = options?.useEntity ? await this.tryCreateCardEntity(card) : null;
     const content = cardId
       ? JSON.stringify({ type: 'card', data: { card_id: cardId } })
       : JSON.stringify(card);
@@ -409,6 +420,9 @@ export class CardKitManager {
       path: { message_id: parentMessageId },
       data: { content, msg_type: 'interactive' },
     });
+    if (res && typeof (res as any).code === 'number' && (res as any).code !== 0) {
+      logger.warn(`[Card 2.0] im.message.reply 返回异常 code=${(res as any).code} msg=${(res as any).msg}`);
+    }
     const sentId = res?.data?.message_id;
     if (sentId && cardId) {
       this.trackEntity(sentId, cardId);
@@ -419,9 +433,10 @@ export class CardKitManager {
   public async sendCardToReceiveId(
     receiveId: string,
     receiveIdType: 'chat_id' | 'open_id',
-    card: CardV2
+    card: CardV2,
+    options?: SendCardOptions
   ): Promise<string | undefined> {
-    const cardId = await this.tryCreateCardEntity(card);
+    const cardId = options?.useEntity ? await this.tryCreateCardEntity(card) : null;
     const content = cardId
       ? JSON.stringify({ type: 'card', data: { card_id: cardId } })
       : JSON.stringify(card);
@@ -430,6 +445,9 @@ export class CardKitManager {
       params: { receive_id_type: receiveIdType },
       data: { receive_id: receiveId, content, msg_type: 'interactive' },
     });
+    if (res && typeof (res as any).code === 'number' && (res as any).code !== 0) {
+      logger.warn(`[Card 2.0] im.message.create 返回异常 code=${(res as any).code} msg=${(res as any).msg}`);
+    }
     const sentId = res?.data?.message_id;
     if (sentId && cardId) {
       this.trackEntity(sentId, cardId);
@@ -475,18 +493,25 @@ export class CardKitManager {
       }
     }
 
-    await this.client.im.message.patch({
+    const patchRes = await this.client.im.message.patch({
       path: { message_id: messageId },
       data: { content: JSON.stringify(card) },
     });
+    if (patchRes && typeof (patchRes as any).code === 'number' && (patchRes as any).code !== 0) {
+      logger.warn(
+        `[Card 2.0] im.message.patch 返回异常 messageId=${messageId} code=${(patchRes as any).code} msg=${(patchRes as any).msg}`
+      );
+      return false;
+    }
     return true;
   }
 
   /**
-   * Build the correct `card.action.trigger` callback return value for both CardKit entities and raw Card JSON 2.0.
-   * - For tracked CardKit entities (`card_id`), updates the entity via `cardkit.v1.card.update` and returns toast only
-   *   (Feishu rejects `card.type="raw"` callback overwrites on CardKit entity messages).
-   * - For raw Card JSON 2.0 messages, returns synchronous `{ card: { type: "raw", data } }` for instant rendering.
+   * Build the `card.action.trigger` callback response for Card JSON 2.0 cards.
+   * - For direct Card JSON 2.0 messages (default), returns synchronous `{ card: { type: "raw", data } }`
+   *   so Feishu renders the updated page atomically within the callback round-trip with zero flicker.
+   * - For opt-in CardKit Entity (`card_id`) messages, schedules `cardkit.v1.card.update` asynchronously
+   *   AFTER returning the callback response so the entity update never collides with an active callback.
    */
   public async respondToAction(
     openMessageId: string | undefined,
@@ -494,12 +519,12 @@ export class CardKitManager {
     toast?: { type: 'info' | 'success' | 'warning' | 'error'; content: string }
   ): Promise<Record<string, any>> {
     if (openMessageId && this.entities.has(openMessageId)) {
-      try {
-        await this.updateCard(openMessageId, card);
-        return toast ? { toast } : {};
-      } catch (err: any) {
-        logger.warn(`[CardKit 2.0] respondToAction 实体更新失败，回退 raw 回调: ${err?.message || err}`);
-      }
+      setTimeout(() => {
+        this.updateCard(openMessageId, card).catch((err: any) => {
+          logger.warn(`[CardKit 2.0] respondToAction 异步实体更新失败: ${err?.message || err}`);
+        });
+      }, 50);
+      return toast ? { toast } : {};
     }
     const resp: Record<string, any> = {
       card: { type: 'raw', data: card },

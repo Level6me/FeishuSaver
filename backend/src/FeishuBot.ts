@@ -71,7 +71,7 @@ const DOUBAN_BATCH_TTL_MS = 10 * 60 * 1000;
 const DOUBAN_PAGE_TTL_MS = 5 * 60 * 1000;
 const DOUBAN_PAGE_CACHE_MAX = 100;
 const DOUBAN_ABSTRACT_TTL_MS = 30 * 60 * 1000;
-const SYNC_ACTION_GRACE_MS = 2000;
+const SYNC_ACTION_GRACE_MS = 1500;
 
 interface CachedDoubanBatch {
   movies: any[];
@@ -260,6 +260,7 @@ async function raceAtomicCardAction(
     }
   };
 
+  const startedAt = Date.now();
   const TIMEOUT_SENTINEL = Symbol('timeout');
 
   const workPromise = work()
@@ -289,6 +290,9 @@ async function raceAtomicCardAction(
     }
     cardStateCache.set(openMessageId, raceRes.card);
     options.onResolved?.(raceRes.card);
+    logger.info(
+      `[CardAction] sync fast-path target=${options.targetKey || 'anonymous'} msg=${openMessageId} elapsed=${Date.now() - startedAt}ms`
+    );
     return cardKit.respondToAction(
       openMessageId,
       raceRes.card,
@@ -296,7 +300,10 @@ async function raceAtomicCardAction(
     );
   }
 
-  // Slow path (>2.0s): keep current card intact (zero collapse/flash) and swap atomically when ready
+  // Slow path (>1.5s): keep current card intact (zero collapse/flash) and swap atomically when ready
+  logger.info(
+    `[CardAction] async slow-path target=${options.targetKey || 'anonymous'} msg=${openMessageId} grace=${SYNC_ACTION_GRACE_MS}ms`
+  );
   workPromise.then(async (settled) => {
     clearActiveTarget();
     if (!isLatestCardOp(openMessageId, opId)) return;
@@ -307,9 +314,13 @@ async function raceAtomicCardAction(
     if (!settled.card) return;
     cardStateCache.set(openMessageId, settled.card);
     options.onResolved?.(settled.card);
-    await cardKit.updateCard(openMessageId, settled.card).catch((e) => {
+    const patched = await cardKit.updateCard(openMessageId, settled.card).catch((e) => {
       logger.error('Async atomic card update failed:', e);
+      return false;
     });
+    logger.info(
+      `[CardAction] async patch done target=${options.targetKey || 'anonymous'} msg=${openMessageId} ok=${patched} total=${Date.now() - startedAt}ms`
+    );
   });
 
   return { toast: { type: 'info', content: options.pendingToast } };

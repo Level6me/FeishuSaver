@@ -121,7 +121,57 @@ describe('CardKit 2.0 full card suite & transport manager', () => {
     expect(buildDoubanTabElements('tv', '美剧').length).toBe(5);
   });
 
-  test('CardKitManager creates & updates CardKit 2.0 entities and handles respondToAction cleanly', async () => {
+  test('CardKitManager defaults to direct Card JSON 2.0 with synchronous raw callback updates and patch updates', async () => {
+    const createMock = jest.fn().mockResolvedValue({ code: 0, data: { card_id: '73500001' } });
+    const updateMock = jest.fn().mockResolvedValue({ code: 0, data: {} });
+    const replyMock = jest.fn().mockResolvedValue({ code: 0, data: { message_id: 'om_v2_direct_1' } });
+    const patchMock = jest.fn().mockResolvedValue({ code: 0, data: {} });
+
+    const mockClient: any = {
+      cardkit: { v1: { card: { create: createMock, update: updateMock } } },
+      im: { message: { reply: replyMock, create: replyMock, patch: patchMock } },
+    };
+
+    const mgr = new CardKitManager(mockClient);
+    const initCard = buildLoadingCard('🔍 搜索中', '正在检索…');
+    const msgId = await mgr.replyCard('om_user_1', initCard);
+
+    expect(msgId).toBe('om_v2_direct_1');
+    // Direct Card JSON 2.0 does not create a CardKit entity by default
+    expect(createMock).not.toHaveBeenCalled();
+    expect(mgr.isTrackedEntity('om_v2_direct_1')).toBe(false);
+    expect(replyMock).toHaveBeenCalledWith({
+      path: { message_id: 'om_user_1' },
+      data: {
+        content: JSON.stringify(initCard),
+        msg_type: 'interactive',
+      },
+    });
+
+    // Async update uses im.message.patch with full Card JSON 2.0
+    const doneCard = buildSaveSuccessCard('夸克网盘');
+    const ok = await mgr.updateCard('om_v2_direct_1', doneCard);
+    expect(ok).toBe(true);
+    expect(patchMock).toHaveBeenCalledWith({
+      path: { message_id: 'om_v2_direct_1' },
+      data: { content: JSON.stringify(doneCard) },
+    });
+
+    // respondToAction returns synchronous { card: { type: 'raw', data } } with zero extra HTTP calls
+    const nextCard = buildConfigCard(5);
+    const cbResp = await mgr.respondToAction('om_v2_direct_1', nextCard, {
+      type: 'success',
+      content: '已翻页',
+    });
+    expect(updateMock).not.toHaveBeenCalled();
+    expect(patchMock).toHaveBeenCalledTimes(1);
+    expect(cbResp).toEqual({
+      card: { type: 'raw', data: nextCard },
+      toast: { type: 'success', content: '已翻页' },
+    });
+  });
+
+  test('CardKitManager supports opt-in CardKit Entity mode and defers entity update outside callback', async () => {
     const createMock = jest.fn().mockResolvedValue({ code: 0, data: { card_id: '73500001' } });
     const updateMock = jest.fn().mockResolvedValue({ code: 0, data: {} });
     const replyMock = jest.fn().mockResolvedValue({ code: 0, data: { message_id: 'om_bot_1' } });
@@ -134,7 +184,7 @@ describe('CardKit 2.0 full card suite & transport manager', () => {
 
     const mgr = new CardKitManager(mockClient);
     const initCard = buildLoadingCard('🔍 搜索中', '正在检索…');
-    const msgId = await mgr.replyCard('om_user_1', initCard);
+    const msgId = await mgr.replyCard('om_user_1', initCard, { useEntity: true });
 
     expect(msgId).toBe('om_bot_1');
     expect(createMock).toHaveBeenCalledTimes(1);
@@ -158,18 +208,20 @@ describe('CardKit 2.0 full card suite & transport manager', () => {
       },
     });
 
-    // respondToAction on tracked entity updates via CardKit API & returns toast only (not card.type=raw)
+    // respondToAction on tracked entity returns immediately & updates asynchronously after callback
     const cbResp = await mgr.respondToAction('om_bot_1', buildConfigCard(5), {
       type: 'success',
       content: '已更新',
     });
+    expect(cbResp).toEqual({ toast: { type: 'success', content: '已更新' } });
+    expect(updateMock).toHaveBeenCalledTimes(1); // Not yet called synchronously inside callback
+    await new Promise((r) => setTimeout(r, 80));
     expect(updateMock).toHaveBeenCalledTimes(2);
     expect(updateMock.mock.calls[1][0].data.sequence).toBe(3);
-    expect(cbResp).toEqual({ toast: { type: 'success', content: '已更新' } });
     expect(patchMock).not.toHaveBeenCalled();
   });
 
-  test('CardKitManager gracefully degrades to Card JSON 2.0 direct send/patch when cardkit:card:write is absent', async () => {
+  test('CardKitManager gracefully degrades when opt-in entity mode lacks cardkit:card:write', async () => {
     const createMock = jest.fn().mockResolvedValue({ code: 99991672, msg: 'no cardkit:card:write permission' });
     const replyMock = jest.fn().mockResolvedValue({ code: 0, data: { message_id: 'om_raw_1' } });
     const patchMock = jest.fn().mockResolvedValue({ code: 0, data: {} });
@@ -181,13 +233,13 @@ describe('CardKit 2.0 full card suite & transport manager', () => {
 
     const mgr = new CardKitManager(mockClient);
     const card1 = buildWelcomeGuideCard(8);
-    const msgId = await mgr.replyCard('om_user_2', card1);
+    const msgId = await mgr.replyCard('om_user_2', card1, { useEntity: true });
     expect(msgId).toBe('om_raw_1');
     expect(mgr.isTrackedEntity('om_raw_1')).toBe(false);
     expect(JSON.parse(replyMock.mock.calls[0][0].data.content).schema).toBe('2.0');
 
-    // Second send skips card.create immediately after permission probe failed
-    await mgr.replyCard('om_user_3', buildConfigCard(8));
+    // Second entity send skips card.create immediately after permission probe failed
+    await mgr.replyCard('om_user_3', buildConfigCard(8), { useEntity: true });
     expect(createMock).toHaveBeenCalledTimes(1);
 
     // Update uses im.message.patch with Card JSON 2.0
@@ -223,7 +275,7 @@ describe('CardKit 2.0 full card suite & transport manager', () => {
     };
 
     const mgr = new CardKitManager(mockClient);
-    await mgr.replyCard('om_user_seq', buildWelcomeGuideCard(1));
+    await mgr.replyCard('om_user_seq', buildWelcomeGuideCard(1), { useEntity: true });
 
     await Promise.all([
       mgr.updateCard('om_seq_1', buildConfigCard(1)),
